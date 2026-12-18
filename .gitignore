@@ -1,5 +1,1 @@
-node_modules
-# Private filter list
-private.filter
-# Logs
-logs
+.DS_Store
