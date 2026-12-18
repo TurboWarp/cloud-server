@@ -1,0 +1,23 @@
+name: Go CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: droplet
+
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Install Go
+      uses: actions/setup-go@v5
+      with:
+        go-version-file: droplet/go.mod
+    - run: go vet ./...
+    - run: go test -race ./...

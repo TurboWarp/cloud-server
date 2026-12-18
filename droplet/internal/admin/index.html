@@ -1,0 +1,639 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>droplet</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --text: #1d2026;
+  --muted: #6b7280;
+  --background: #ffffff;
+  --surface: #f6f7f9;
+  --border: #e3e5e9;
+  --accent: #2563eb;
+  --danger: #c2410c;
+  --danger-surface: #fff4ed;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --text: #e6e8eb;
+    --muted: #9198a1;
+    --background: #15171a;
+    --surface: #1d2024;
+    --border: #2c3036;
+    --accent: #7aa7ff;
+    --danger: #fb923c;
+    --danger-surface: #2a1c12;
+  }
+}
+
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  font: 13px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+  color: var(--text);
+  background: var(--background);
+}
+code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+
+header {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  padding: 10px 16px;
+  background: var(--background);
+  border-bottom: 1px solid var(--border);
+}
+#server-name { font-weight: 600; }
+nav { display: flex; gap: 2px; }
+nav a { padding: 4px 10px; border-radius: 6px; color: var(--muted); }
+nav a:hover { text-decoration: none; background: var(--surface); }
+nav a.current { color: var(--text); background: var(--surface); font-weight: 600; }
+.controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+#status { margin-left: auto; color: var(--muted); }
+#status.error { color: var(--danger); }
+
+input, select, button {
+  font: inherit;
+  color: inherit;
+  background: var(--background);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px 8px;
+}
+input[type=checkbox] { padding: 0; }
+button { cursor: pointer; background: var(--surface); }
+button:hover { border-color: var(--muted); }
+button.danger { color: var(--danger); }
+button.link { border: 0; padding: 0; background: none; color: var(--accent); }
+button.link:hover { text-decoration: underline; }
+
+main { padding: 16px; }
+h2 { font-size: 15px; margin: 0 0 8px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+h2 button { font-size: 13px; font-weight: normal; }
+h3 { font-size: 13px; margin: 20px 0 8px; color: var(--muted); font-weight: 600; }
+p { margin: 8px 0; }
+.muted { color: var(--muted); }
+
+.summary { display: flex; flex-wrap: wrap; gap: 8px 24px; margin: 0 0 12px; }
+.summary div { display: flex; flex-direction: column; }
+.summary dt { color: var(--muted); font-size: 11px; }
+.summary dd { margin: 0; font-weight: 600; font-variant-numeric: tabular-nums; }
+
+.notice { padding: 8px 12px; border-radius: 6px; background: var(--danger-surface); color: var(--danger); }
+
+.table-wrap { overflow-x: auto; }
+table { border-collapse: collapse; font-variant-numeric: tabular-nums; }
+th, td { padding: 4px 12px 4px 0; text-align: right; white-space: nowrap; }
+th { color: var(--muted); font-weight: 500; border-bottom: 1px solid var(--border); user-select: none; }
+th.sortable { cursor: pointer; }
+th.sortable:hover, th.sorted { color: var(--text); }
+th.text, td.text { text-align: left; }
+td.text { max-width: 36em; overflow: hidden; text-overflow: ellipsis; }
+td.empty { color: var(--muted); }
+tbody tr:hover { background: var(--surface); }
+
+form.inline { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 0 0 16px; }
+</style>
+
+<header>
+  <span id="server-name">droplet</span>
+  <nav>
+    <a href="#rooms">Rooms</a>
+    <a href="#clients">Clients</a>
+    <a href="#stored" id="nav-stored" hidden>Stored</a>
+    <a href="#blocks" id="nav-blocks" hidden>Blocks</a>
+  </nav>
+  <div class="controls">
+    <input id="filter" type="search" placeholder="Filter" autocomplete="off" spellcheck="false">
+    <label id="group-control" hidden>Group by
+      <select id="group-by">
+        <option value="">nothing</option>
+        <option value="username">username</option>
+        <option value="address">address</option>
+        <option value="room">room</option>
+        <option value="userAgent">user agent</option>
+        <option value="origin">origin</option>
+      </select>
+    </label>
+    <label><input id="auto-refresh" type="checkbox" checked> Auto refresh</label>
+  </div>
+  <span id="status"></span>
+</header>
+
+<main id="content"></main>
+
+<script>
+'use strict';
+
+const REFRESH_MS = 2000;
+const RATE_SAMPLES = 6;
+const MAX_ROWS = 500;
+const BLOCK_KINDS = {
+  room: 'room',
+  room_pattern: 'room pattern',
+  username: 'username',
+  username_pattern: 'username pattern',
+};
+
+// Everything from the server is untrusted, so it is only ever inserted as text.
+function h(tag, props, ...children) {
+  const element = document.createElement(tag);
+  Object.assign(element, props);
+  element.append(...children.flat().filter(child => child != null && child !== false));
+  return element;
+}
+const $ = id => document.getElementById(id);
+
+const format = {
+  number: n => n == null ? '–' : n.toLocaleString('en-US'),
+  rate: n => n == null ? '–' : n < 10 ? n.toFixed(1) : Math.round(n).toLocaleString('en-US'),
+  percent: n => n == null ? '–' : (n * 100).toFixed(1) + '%',
+  yes: b => b ? 'yes' : '',
+  bytes(n) {
+    if (n < 1024) return n + ' B';
+    const units = ['KB', 'MB', 'GB'];
+    let unit = -1;
+    do { n /= 1024; unit++; } while (n >= 1024 && unit < units.length - 1);
+    return +n.toFixed(1) + ' ' + units[unit];
+  },
+  duration(seconds) {
+    if (seconds == null) return '';
+    if (seconds < 60) return Math.floor(seconds) + 's';
+    if (seconds < 3600) return Math.floor(seconds / 60) + 'm';
+    if (seconds < 86400) return +(seconds / 3600).toFixed(1) + 'h';
+    return +(seconds / 86400).toFixed(1) + 'd';
+  },
+  ago: ms => format.duration(Math.max(state.response.now - ms, 0) / 1000) + ' ago',
+  value: (value, variable) => variable.bytes > value.length ? value + '…' : value,
+};
+
+const roomLink = id => h('a', {href: '#room/' + encodeURIComponent(id), className: 'mono', textContent: id});
+
+const state = {
+  route: {view: 'rooms'},
+  response: null,
+  loading: false,
+  reloadAfterLoading: false,
+  rateSamples: [],
+  sort: {
+    rooms: {key: 'out', descending: true},
+    clients: {key: 'age', descending: true},
+    groups: {key: 'clients', descending: true},
+    variables: {key: 'setsAgo', descending: false},
+    members: {key: 'age', descending: true},
+    stored: {key: 'lastActive', descending: true},
+    blocks: {key: 'added', descending: true},
+  },
+};
+
+// The page works at any path, so requests are relative to it, which needs a trailing slash.
+const apiBase = location.pathname.endsWith('/') ? '' : location.pathname.split('/').pop() + '/';
+
+async function request(path, body) {
+  const options = body === undefined ? {} : {
+    method: 'POST',
+    // The server refuses writes without this header, which other sites can't send.
+    headers: {'Content-Type': 'application/json', 'X-Droplet-Admin': '1'},
+    body: JSON.stringify(body),
+  };
+  const response = await fetch(apiBase + path, options);
+  if (!response.ok) {
+    const message = (await response.text()).trim();
+    throw new Error(message || 'HTTP ' + response.status);
+  }
+  return response.status === 204 ? null : response.json();
+}
+
+// Holding shift skips confirmation. Tracked globally so it also works when a form is submitted with Enter.
+let shiftHeld = false;
+for (const type of ['keydown', 'keyup', 'pointerdown']) addEventListener(type, event => { shiftHeld = event.shiftKey; }, true);
+addEventListener('blur', () => { shiftHeld = false; });
+const confirmed = question => shiftHeld || confirm(question);
+
+async function setBlocked(kind, value, blocked, reason = '') {
+  const question = blocked
+    ? `Block ${BLOCK_KINDS[kind]} "${value}"?\n\nThis applies to every server sharing the blocklist and disconnects anyone it matches.`
+    : `Unblock ${BLOCK_KINDS[kind]} "${value}"?`;
+  if (!confirmed(question)) return false;
+  try {
+    await request('api/block', {kind, value, reason, blocked});
+  } catch (error) {
+    alert(`Could not ${blocked ? 'block' : 'unblock'}: ${error.message}`);
+    return false;
+  }
+  load();
+  return true;
+}
+
+async function deleteStoredRoom(id) {
+  if (!confirmed(`Delete the stored variables of room "${id}"? This can't be undone.`)) return;
+  try {
+    await request('api/delete', {id});
+  } catch (error) {
+    alert(`Could not delete: ${error.message}`);
+    return;
+  }
+  if (state.route.view === 'room') location.hash = '#stored';
+  else load();
+}
+
+// Rates come from how a room's set count changes between refreshes.
+function recordRateSample(time, rooms) {
+  const samples = state.rateSamples;
+  if (samples.length && samples[samples.length - 1].time >= time) return;
+  samples.push({time, sets: new Map(rooms.map(room => [room.id, room.sets]))});
+  // Drop old samples, including any from before a pause in refreshing.
+  while (samples.length > RATE_SAMPLES || samples[0].time < time - 2 * RATE_SAMPLES * REFRESH_MS) samples.shift();
+}
+function addRates(room, now) {
+  room.rate = null;
+  for (const sample of state.rateSamples) {
+    const before = sample.sets.get(room.id);
+    if (before !== undefined && sample.time <= now - 1000 && room.sets >= before) {
+      room.rate = (room.sets - before) * 1000 / (now - sample.time);
+      break;
+    }
+  }
+  room.out = room.rate == null ? null : room.rate * Math.max(room.clients - 1, 0);
+  return room;
+}
+
+function matchesFilter(row, keys) {
+  const query = $('filter').value.trim().toLowerCase();
+  return !query || keys.some(key => String(row[key] ?? '').toLowerCase().includes(query));
+}
+
+function summary(items) {
+  return h('dl', {className: 'summary'},
+    items.map(([label, value]) => h('div', {}, h('dt', {textContent: label}), h('dd', {textContent: value}))));
+}
+
+// columns: {key, label, format?, text?: left-aligned text, sortable?: default true}
+function table(name, columns, rows, {sortOnServer = false} = {}) {
+  const sort = state.sort[name];
+  if (!sortOnServer) {
+    const direction = sort.descending ? -1 : 1;
+    rows.sort((a, b) => {
+      const x = a[sort.key] ?? -Infinity, y = b[sort.key] ?? -Infinity;
+      return (typeof x === 'string' ? x.localeCompare(y) : x - y) * direction;
+    });
+  }
+
+  const headings = columns.map(column => {
+    const sortable = column.sortable !== false;
+    const sorted = sortable && column.key === sort.key;
+    const th = h('th', {
+      className: [column.text && 'text', sortable && 'sortable', sorted && 'sorted'].filter(Boolean).join(' '),
+      textContent: column.label + (sorted ? (sort.descending ? ' ↓' : ' ↑') : ''),
+    });
+    if (sortable) {
+      th.onclick = () => {
+        state.sort[name] = sorted
+          ? {key: column.key, descending: !sort.descending}
+          : {key: column.key, descending: !column.text};
+        if (sortOnServer) load(); else render();
+      };
+    }
+    return th;
+  });
+
+  const body = rows.slice(0, MAX_ROWS).map(row => h('tr', {}, columns.map(column => {
+    const raw = row[column.key];
+    const shown = column.format ? column.format(raw, row) : raw;
+    const td = h('td', {className: column.text ? 'text' : ''}, shown ?? '');
+    if (shown === '–' || shown === '0' || shown === '') td.classList.add('empty');
+    if (column.text && typeof shown === 'string') td.title = shown;
+    return td;
+  })));
+
+  if (!rows.length) return [h('p', {className: 'muted', textContent: 'Nothing here.'})];
+  return [
+    h('div', {className: 'table-wrap'}, h('table', {}, h('thead', {}, h('tr', {}, headings)), h('tbody', {}, body))),
+    rows.length > MAX_ROWS && h('p', {className: 'muted', textContent: `Showing ${MAX_ROWS} of ${format.number(rows.length)}. Filter or sort to see others.`}),
+  ];
+}
+
+const textButton = (label, onclick) => h('button', {type: 'button', className: 'link', textContent: label, onclick});
+
+// The room view only has a preview of each value; these fetch the whole thing.
+const valuePath = (roomId, name) => apiBase + 'api/value?' + new URLSearchParams({room: roomId, name});
+async function copyValue(roomId, name, button) {
+  try {
+    const response = await fetch(valuePath(roomId, name));
+    if (!response.ok) throw new Error((await response.text()).trim() || 'HTTP ' + response.status);
+    await navigator.clipboard.writeText(await response.text());
+    button.textContent = 'Copied';
+  } catch (error) {
+    alert(`Could not copy: ${error.message}. Use Open instead.`);
+  }
+}
+const valueActions = roomId => ({key: 'actions', label: '', sortable: false, format: (_, variable) => [
+  h('button', {type: 'button', className: 'link', textContent: 'Copy', onclick: event => copyValue(roomId, variable.name, event.target)}),
+  ' · ',
+  h('a', {href: valuePath(roomId, variable.name), target: '_blank', rel: 'noreferrer', textContent: 'Open'}),
+]});
+
+function clientColumns(clients) {
+  const blocklist = state.response.blocklist;
+  return [
+    {key: 'id', label: 'ID'},
+    {key: 'username', label: 'Username', text: true},
+    clients.some(client => client.address) && {key: 'address', label: 'Address', text: true},
+    {key: 'age', label: 'Connected', format: format.duration},
+    {key: 'compressed', label: 'Deflate', format: format.yes},
+    {key: 'busy', label: 'Busy', format: format.yes},
+    {key: 'behind', label: 'Behind', format: format.number},
+    {key: 'origin', label: 'Origin', text: true},
+    {key: 'userAgent', label: 'User agent', text: true},
+    blocklist && {key: 'block', label: '', sortable: false,
+      format: (_, client) => textButton('Block', () => setBlocked('username', client.username, true))},
+  ].filter(Boolean);
+}
+
+function renderRooms() {
+  const {now, data, clients, stored} = state.response;
+  const rooms = data.map(room => addRates(room, now));
+  const measured = rooms.some(room => room.rate != null);
+  const total = key => rooms.reduce((sum, room) => sum + (room[key] || 0), 0);
+  const totalOut = measured ? total('out') : null;
+  for (const room of rooms) room.share = room.out == null || !totalOut ? null : room.out / totalOut;
+  const shown = rooms.filter(room => matchesFilter(room, ['id']));
+
+  return [
+    summary([
+      ['Rooms', format.number(rooms.length)],
+      ['With clients', format.number(rooms.filter(room => room.clients).length)],
+      ['Clients', format.number(clients)],
+      ['Sets/s', format.rate(measured ? total('rate') : null)],
+      ['Out/s', format.rate(totalOut)],
+      ['Data', format.bytes(total('bytes'))],
+    ]),
+    table('rooms', [
+      {key: 'id', label: 'Room', text: true, format: roomLink},
+      {key: 'clients', label: 'Clients', format: format.number},
+      {key: 'rate', label: 'Sets/s', format: format.rate},
+      {key: 'out', label: 'Out/s', format: format.rate},
+      {key: 'share', label: 'Share', format: format.percent},
+      {key: 'sets', label: 'Sets', format: format.number},
+      {key: 'variables', label: 'Variables', format: format.number},
+      {key: 'bytes', label: 'Data', format: format.bytes},
+      {key: 'busy', label: 'Busy', format: format.number},
+      {key: 'emptyFor', label: 'Empty for', format: format.duration},
+      stored && {key: 'stored', label: 'Stored', format: format.yes},
+    ].filter(Boolean), shown),
+  ];
+}
+
+function renderClients() {
+  const {data, clients: connected} = state.response;
+  const clients = data.filter(client => matchesFilter(client, ['room', 'username', 'address', 'id', 'origin', 'userAgent']));
+  const groupBy = $('group-by').value;
+
+  if (!groupBy) {
+    return [
+      summary([['Connected', format.number(connected)], ['In a room', format.number(data.length)], ['Shown', format.number(clients.length)]]),
+      table('clients', [{key: 'room', label: 'Room', text: true, format: roomLink}, ...clientColumns(clients)], clients),
+    ];
+  }
+
+  const groups = new Map();
+  for (const client of clients) {
+    const key = client[groupBy] ?? '';
+    if (!groups.has(key)) groups.set(key, {key, clients: 0, rooms: new Set(), usernames: new Set()});
+    const group = groups.get(key);
+    group.clients++;
+    group.rooms.add(client.room);
+    group.usernames.add(client.username);
+  }
+  const rows = [...groups.values()].map(group => ({
+    key: group.key, clients: group.clients, rooms: group.rooms.size, usernames: group.usernames.size,
+  }));
+  return [
+    summary([['Clients', format.number(clients.length)], ['Groups', format.number(rows.length)]]),
+    table('groups', [
+      {key: 'key', label: $('group-by').selectedOptions[0].textContent, text: true, format: groupBy === 'room' ? roomLink : null},
+      {key: 'clients', label: 'Clients', format: format.number},
+      {key: 'rooms', label: 'Rooms', format: format.number},
+      {key: 'usernames', label: 'Usernames', format: format.number},
+    ], rows),
+  ];
+}
+
+function roomHeading(room, ...buttons) {
+  const external = (label, href) => h('a', {textContent: label, href, target: '_blank', rel: 'noreferrer'});
+  const isProject = /^\d+$/.test(room.id);
+  const blocks = room.blockedBy || [];
+  // A room blocked only by a pattern is unblocked by removing the pattern, on the blocks page.
+  const canToggleBlock = state.response.blocklist && (!blocks.length || blocks.some(block => block.kind === 'room'));
+  return [
+    h('h2', {},
+      h('span', {}, 'Room ', h('code', {textContent: room.id})),
+      isProject && external('TurboWarp', 'https://turbowarp.org/' + room.id),
+      isProject && external('Scratch', 'https://scratch.mit.edu/projects/' + room.id + '/'),
+      canToggleBlock && h('button', {type: 'button', textContent: blocks.length ? 'Unblock' : 'Block',
+        onclick: () => setBlocked('room', room.id, !blocks.length)}),
+      ...buttons),
+    blocks.length > 0 && h('p', {className: 'notice'},
+      'Nobody can join this room. Blocked by ',
+      blocks.map(block => block.kind === 'room' ? 'its own entry' : `${BLOCK_KINDS[block.kind]} ${block.value}`)
+        .map((text, i) => text + (blocks[i].reason ? ` (${blocks[i].reason})` : '')).join(' and '),
+      '.'),
+  ];
+}
+
+function renderRoom() {
+  const room = state.response.data;
+  if (room.cold) return renderStoredRoom(room);
+
+  addRates(room, state.response.now);
+  const usernames = new Map(room.members.map(client => [client.id, client.username]));
+  for (const variable of room.vars) {
+    variable.setsAgo = room.sets - variable.setAt;
+    variable.setBy = usernames.get(variable.writer) ?? '';
+  }
+  return [
+    roomHeading(room),
+    summary([
+      ['Clients', format.number(room.clients)],
+      ['Sets/s', format.rate(room.rate)],
+      ['Out/s', format.rate(room.out)],
+      ['Sets', format.number(room.sets)],
+      ['Variables', format.number(room.variables)],
+      ['Data', format.bytes(room.bytes)],
+      ['Busy', format.number(room.busy)],
+      ...(room.emptyFor ? [['Empty for', format.duration(room.emptyFor)]] : []),
+      ...(state.response.stored ? [['Stored', room.stored ? 'yes' : 'no']] : []),
+    ]),
+    h('h3', {textContent: 'Variables'}),
+    table('variables', [
+      {key: 'name', label: 'Name', text: true},
+      {key: 'bytes', label: 'Size', format: format.bytes},
+      {key: 'setsAgo', label: 'Sets ago', format: format.number},
+      {key: 'setBy', label: 'Last set by', text: true},
+      {key: 'value', label: 'Value', text: true, format: format.value},
+      valueActions(room.id),
+    ], room.vars),
+    h('h3', {textContent: 'Clients'}),
+    table('members', clientColumns(room.members),
+      room.members.filter(client => matchesFilter(client, ['username', 'address', 'id', 'origin', 'userAgent']))),
+  ];
+}
+
+function renderStoredRoom(room) {
+  return [
+    roomHeading(room, h('button', {type: 'button', className: 'danger', textContent: 'Delete', onclick: () => deleteStoredRoom(room.id)})),
+    h('p', {className: 'muted', textContent: "Nobody is in this room and it isn't in memory. This is what's stored for when someone joins."}),
+    summary([['Last used', format.ago(room.lastActive)], ['Variables', format.number(room.variables)], ['Data', format.bytes(room.bytes)]]),
+    h('h3', {textContent: 'Variables'}),
+    table('variables', [
+      {key: 'name', label: 'Name', text: true},
+      {key: 'bytes', label: 'Size', format: format.bytes},
+      {key: 'value', label: 'Value', text: true, format: format.value},
+      valueActions(room.id),
+    ], room.vars),
+  ];
+}
+
+function renderStored() {
+  const stored = state.response.data;
+  const ofLimit = (value, limit, formatter) => `${formatter(value)} of ${formatter(limit)} (${format.percent(value / limit)})`;
+  return [
+    summary([
+      ['Rooms', ofLimit(stored.rooms, stored.maxRooms, format.number)],
+      ['Data', ofLimit(stored.bytes, stored.maxBytes, format.bytes)],
+      ['Largest room allowed', format.bytes(stored.maxRoomBytes)],
+      ['Kept for', format.duration(stored.retention)],
+      ['Matching', format.number(stored.matched)],
+    ]),
+    table('stored', [
+      {key: 'id', label: 'Room', text: true, format: roomLink},
+      {key: 'bytes', label: 'Size', format: format.bytes},
+      {key: 'lastActive', label: 'Last used', format: format.ago},
+      {key: 'inMemory', label: 'In memory', format: format.yes, sortable: false},
+      {key: 'delete', label: '', sortable: false,
+        format: (_, room) => room.inMemory ? '' : textButton('Delete', () => deleteStoredRoom(room.id))},
+    ], stored.list, {sortOnServer: true}),
+    stored.matched > stored.list.length && h('p', {className: 'muted',
+      textContent: `Showing ${format.number(stored.list.length)} of ${format.number(stored.matched)}. Filter or sort to see others.`}),
+  ];
+}
+
+// Built once so that re-rendering the list doesn't clear what is being typed.
+const blockForm = (() => {
+  const kind = h('select', {}, Object.entries(BLOCK_KINDS).map(([value, label]) => h('option', {value, textContent: label})));
+  const value = h('input', {placeholder: 'Room ID, username or pattern', required: true, size: 30, autocomplete: 'off', spellcheck: false});
+  const reason = h('input', {placeholder: 'Reason (optional)', maxLength: 200, size: 24, autocomplete: 'off'});
+  const form = h('form', {className: 'inline'}, kind, value, reason, h('button', {textContent: 'Block'}));
+  form.onsubmit = async event => {
+    event.preventDefault();
+    // Room IDs may legitimately start or end with spaces.
+    const text = kind.value === 'room' ? value.value : value.value.trim();
+    if (await setBlocked(kind.value, text, true, reason.value)) form.reset();
+  };
+  return form;
+})();
+
+function renderBlocks() {
+  const blocks = state.response.data.filter(block => matchesFilter(block, ['kind', 'value', 'reason']));
+  const count = kindName => format.number(state.response.data.filter(block => block.kind === kindName).length);
+  return [
+    blockForm,
+    h('p', {className: 'muted', textContent: 'Patterns are case-insensitive regular expressions that match anywhere unless anchored with ^ and $. Username patterns see the name with - and _ removed.'}),
+    summary(Object.entries(BLOCK_KINDS).map(([kindName, label]) => [label[0].toUpperCase() + label.slice(1) + 's', count(kindName)])),
+    table('blocks', [
+      {key: 'kind', label: 'Kind', text: true, format: kindName => BLOCK_KINDS[kindName]},
+      {key: 'value', label: 'Blocked', text: true, format: (text, block) => block.kind === 'room' ? roomLink(text) : h('code', {textContent: text})},
+      {key: 'added', label: 'Added', format: format.ago},
+      {key: 'reason', label: 'Reason', text: true},
+      {key: 'unblock', label: '', sortable: false, format: (_, block) => textButton('Unblock', () => setBlocked(block.kind, block.value, false))},
+    ], blocks),
+  ];
+}
+
+const views = {rooms: renderRooms, clients: renderClients, room: renderRoom, stored: renderStored, blocks: renderBlocks};
+
+function render() {
+  if (!state.response) return;
+  $('content').replaceChildren(...views[state.route.view]().flat().filter(Boolean));
+}
+
+function apiPath(route) {
+  if (route.view === 'room') return 'api/room?id=' + encodeURIComponent(route.id);
+  if (route.view === 'stored') {
+    const {key, descending} = state.sort.stored;
+    return 'api/stored?' + new URLSearchParams({q: $('filter').value.trim(), sort: key, dir: descending ? 'desc' : 'asc', limit: MAX_ROWS});
+  }
+  return 'api/' + route.view;
+}
+
+async function load() {
+  if (state.loading) {
+    state.reloadAfterLoading = true;
+    return;
+  }
+  state.loading = true;
+  state.reloadAfterLoading = false;
+  const route = state.route;
+  try {
+    const response = await request(apiPath(route));
+    if (route !== state.route) return;
+    state.response = response;
+    if (route.view === 'rooms') recordRateSample(response.now, response.data);
+    if (route.view === 'room' && !response.data.cold) recordRateSample(response.now, [response.data]);
+    $('nav-stored').hidden = !response.stored;
+    $('nav-blocks').hidden = !response.blocklist;
+    render();
+    $('status').className = '';
+    $('status').textContent = `Up ${format.duration((response.now - response.started) / 1000)} · updated ${new Date().toLocaleTimeString()}`;
+  } catch (error) {
+    if (route !== state.route) return;
+    $('status').className = 'error';
+    $('status').textContent = error.message;
+    if (!state.response) $('content').replaceChildren(h('p', {className: 'muted', textContent: error.message}));
+  } finally {
+    state.loading = false;
+    if (route !== state.route || state.reloadAfterLoading) load();
+  }
+}
+
+function navigate() {
+  let hash = location.hash.slice(1);
+  try { hash = decodeURIComponent(hash); } catch {}
+  state.route = hash.startsWith('room/')
+    ? {view: 'room', id: hash.slice('room/'.length)}
+    : {view: ['clients', 'stored', 'blocks'].includes(hash) ? hash : 'rooms'};
+  const navTarget = state.route.view === 'room' ? '' : '#' + state.route.view;
+  for (const link of document.querySelectorAll('nav a')) link.classList.toggle('current', link.hash === navTarget);
+  $('group-control').hidden = state.route.view !== 'clients';
+  $('filter').value = '';
+  state.rateSamples = [];
+  state.response = null;
+  $('content').replaceChildren();
+  load();
+}
+
+let filterTimer = 0;
+$('filter').oninput = () => {
+  if (state.route.view !== 'stored') return render();
+  // The stored list is filtered on the server.
+  clearTimeout(filterTimer);
+  filterTimer = setTimeout(load, 250);
+};
+$('group-by').onchange = render;
+$('auto-refresh').onchange = () => { if ($('auto-refresh').checked) load(); };
+window.onhashchange = navigate;
+setInterval(() => {
+  // Listing stored rooms scans the whole store, and the blocklist only changes when someone edits it.
+  const manual = state.route.view === 'stored' || state.route.view === 'blocks';
+  if ($('auto-refresh').checked && !document.hidden && !manual) load();
+}, REFRESH_MS);
+navigate();
+</script>
