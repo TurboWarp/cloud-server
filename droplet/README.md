@@ -1,8 +1,10 @@
 # Droplet
 
-A reasonably fast [cloud variable server](../doc/protocol.md).
+A reasonably fast [cloud variable server](../doc/protocol.md) written in Go.
 
-For transparency, AI was heavily used in the server's development and validation. If this is a concern for you, you can use [Puddle](../puddle/) instead.
+It uses its own WebSocket protocol implementation (no external libraries) so that we get more control over the pipeline. For example, its able to reuse compressed frames across sockets which requires taking some control over how the protocol works, beyond what most libraries would expose.
+
+For transparency, AI was heavily used in the server's development and validation.
 
 ## Performance
 
@@ -14,7 +16,7 @@ And memory usage dropped by 90%.
 
 ![](images/memory.svg)
 
-This is despite an *increase* in peak concurrent clients due to loosened project blocklists.
+This is despite a 40% *increase* in peak concurrent clients due to loosened project blocklists.
 
 ## Development
 

@@ -1,6 +1,6 @@
 # Puddle
 
-Node.js cloud data server for Scratch 3 implementing [the Scratch 3 protocol](../doc/protocol.md).
+A [cloud variable server](../doc/protocol.md) written in Node.js.
 
 ## Restrictions
 
