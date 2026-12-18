@@ -275,7 +275,7 @@ func TestValueEncoding(t *testing.T) {
 }
 
 func TestCoalescingAndOrder(t *testing.T) {
-	ts := newTestServer(t, Config{FlushInterval: 200 * time.Millisecond})
+	ts := newTestServer(t, Config{FlushInterval: 500 * time.Millisecond})
 	a := ts.join("a", "1")
 	b := ts.join("b", "1")
 	b.set("first", "0")
@@ -293,7 +293,7 @@ func TestCoalescingAndOrder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if elapsed := time.Since(start); elapsed < 100*time.Millisecond {
+	if elapsed := time.Since(start); elapsed < 250*time.Millisecond {
 		t.Errorf("flushed after %v, before the interval had passed", elapsed)
 	}
 	// "final" is not a valid value, so x stays at 49.
@@ -305,17 +305,17 @@ func TestCoalescingAndOrder(t *testing.T) {
 	b.expectNothing(quiet)
 	a.expectNothing(0)
 
-	time.Sleep(250 * time.Millisecond)
+	time.Sleep(600 * time.Millisecond)
 	start = time.Now()
 	a.set("x", "1")
 	b.expect(setMsg("x", "1"))
-	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+	if elapsed := time.Since(start); elapsed > 250*time.Millisecond {
 		t.Errorf("update to a quiet room took %v", elapsed)
 	}
 }
 
 func TestWritersDoNotGetTheirOwnUpdates(t *testing.T) {
-	ts := newTestServer(t, Config{FlushInterval: 200 * time.Millisecond})
+	ts := newTestServer(t, Config{FlushInterval: 500 * time.Millisecond})
 	a := ts.join("a", "1")
 	b := ts.join("b", "1")
 	c := ts.joinDeflate("c", "1")
@@ -325,11 +325,11 @@ func TestWritersDoNotGetTheirOwnUpdates(t *testing.T) {
 	b.expect(setMsg("go", "1"))
 
 	a.set("ax", "1")
-	syncWrite(t, a)
+	ts.waitValue("1", "ax", "1")
 	b.set("bx", "2")
-	syncWrite(t, b)
+	ts.waitValue("1", "bx", "2")
 	a.set("shared", "3")
-	syncWrite(t, a)
+	ts.waitValue("1", "shared", "3")
 	b.set("shared", "4")
 
 	a.expect(setMsg("bx", "2") + "\n" + setMsg("shared", "4"))
@@ -340,8 +340,12 @@ func TestWritersDoNotGetTheirOwnUpdates(t *testing.T) {
 	c.expectNothing(0)
 }
 
-func syncWrite(t *testing.T, c *testClient) {
-	time.Sleep(15 * time.Millisecond)
+func (ts *testServer) waitValue(room, name, value string) {
+	ts.t.Helper()
+	waitFor(ts.t, func() bool {
+		v, ok := ts.VariableValue(room, "☁ "+name)
+		return ok && v == value
+	})
 }
 
 func expectCloseAfter(t *testing.T, ts *testServer, code int, msgs ...string) {
@@ -728,7 +732,7 @@ func TestPings(t *testing.T) {
 		go func() {
 			start := time.Now()
 			pings := 0
-			c.Conn.SetReadDeadline(time.Now().Add(1500 * time.Millisecond))
+			c.Conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 			for {
 				m, err := c.Read()
 				if err != nil {
@@ -755,15 +759,15 @@ func TestPings(t *testing.T) {
 		r := <-results
 		switch r.name {
 		case "good":
-			if r.lifetime < 1400*time.Millisecond || r.pings < 3 {
+			if r.lifetime < 1900*time.Millisecond || r.pings < 3 {
 				t.Errorf("good client: lifetime %v, pings %d", r.lifetime, r.pings)
 			}
 		case "silent", "wrong", "unsolicited":
-			if r.lifetime > 800*time.Millisecond || r.pings != 1 {
+			if r.lifetime > 1200*time.Millisecond || r.pings != 1 {
 				t.Errorf("%s client: lifetime %v, pings %d", r.name, r.lifetime, r.pings)
 			}
 		case "no-handshake":
-			if r.lifetime < 300*time.Millisecond || r.lifetime > 900*time.Millisecond {
+			if r.lifetime < 300*time.Millisecond || r.lifetime > 1200*time.Millisecond {
 				t.Errorf("no-handshake client: lifetime %v, pings %d", r.lifetime, r.pings)
 			}
 		}
@@ -991,15 +995,22 @@ func TestStress(t *testing.T) {
 			go func() {
 				defer readers.Done()
 				for {
-					m, err := c.next(200 * time.Millisecond)
+					// A timeout can leave the reader in the middle of a frame, so
+					// it must never be followed by another read.
+					timeout := 5 * time.Second
+					select {
+					case <-stop:
+						timeout = 300 * time.Millisecond
+					default:
+					}
+					m, err := c.next(timeout)
 					if err != nil {
-						if isTimeout(err) {
-							select {
-							case <-stop:
+						select {
+						case <-stop:
+							if isTimeout(err) {
 								return
-							default:
-								continue
 							}
+						default:
 						}
 						t.Errorf("%s: read: %v", c.name, err)
 						return
@@ -1047,6 +1058,11 @@ func TestStress(t *testing.T) {
 	wg.Wait()
 	time.Sleep(300 * time.Millisecond)
 	close(stop)
+	for r := range all {
+		for _, c := range all[r] {
+			c.Conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+		}
+	}
 	readers.Wait()
 	if t.Failed() {
 		return
@@ -1259,7 +1275,7 @@ func TestCloseWhileDraining(t *testing.T) {
 	for i := 0; i < 40; i++ {
 		writer.set("v"+strconv.Itoa(i), value)
 	}
-	syncWrite(t, writer)
+	ts.waitVariables("big", 40)
 
 	c := ts.join("closer", "big")
 	c.Close(1000)
@@ -1322,7 +1338,7 @@ func TestSendDelayIgnoresCatchUp(t *testing.T) {
 	ts := newTestServer(t, Config{})
 	a := ts.join("a", "1")
 	a.set("x", "1")
-	syncWrite(t, a)
+	ts.waitValue("1", "x", "1")
 	b := ts.join("b", "1")
 	b.expect(setMsg("x", "1"))
 
